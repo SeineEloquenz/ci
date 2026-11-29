@@ -48,6 +48,10 @@ on:
         description: Fastlane metadata dir (holds <locale>/changelogs/<versionCode>.txt), relative to working-directory.
         type: string
         default: fastlane/metadata/android
+      setup-script:
+        description: Script run from working-directory before building, for extra toolchains. Leave empty to skip.
+        type: string
+        default: ""
       setup-rust:
         description: Install cargo-ndk and the Android Rust targets before building (for apps with a Rust component).
         type: boolean
@@ -119,6 +123,11 @@ jobs:
         run: |
           cargo install cargo-ndk
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+      - name: Run setup script
+        if: ${{ inputs.setup-script != '' }}
+        working-directory: ${{ inputs.working-directory }}
+        run: ${{ inputs.setup-script }}
 
       - name: Build release APK
         working-directory: ${{ inputs.working-directory }}
