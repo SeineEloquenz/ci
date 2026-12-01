@@ -2,6 +2,8 @@ name: Android Release
 
 # The caller must grant `contents: write` on the job that calls this workflow.
 #
+# A version name with a hyphen, such as 1.2.0-beta.1, is published as a GitHub pre-release and never to Google Play.
+#
 # Secrets (pass explicitly or via `secrets: inherit`):
 #   KEYSTORE              base64-encoded upload keystore (.jks); decoded to ${RUNNER_TEMP}/keystore.jks
 #   KEYSTORE_PASSWORD     keystore password
@@ -101,6 +103,8 @@ jobs:
           echo "versionCode=$VERSION_CODE versionName=$VERSION_NAME"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          # A version name with a hyphen, such as 1.2.0-beta.1, is a pre-release
+          if [[ "$VERSION_NAME" == *-* ]]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
 
       - name: Copy CI gradle.properties
         run: mkdir -p ~/.gradle && cp .github/ci-gradle.properties ~/.gradle/gradle.properties
@@ -138,7 +142,7 @@ jobs:
         run: ./gradlew ${{ inputs.test-task }} ${{ inputs.assemble-task }}
 
       - name: Build release bundle
-        if: ${{ inputs.publish-play }}
+        if: ${{ inputs.publish-play && steps.version.outputs.prerelease != 'true' }}
         working-directory: ${{ inputs.working-directory }}
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -184,9 +188,10 @@ jobs:
         with:
           files: ${{ inputs.working-directory }}/${{ inputs.apk-path }}/*.apk
           body_path: ${{ steps.notes.outputs.changelog }}
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
 
       - name: Publish to Google Play
-        if: ${{ inputs.publish-play }}
+        if: ${{ inputs.publish-play && steps.version.outputs.prerelease != 'true' }}
         uses: r0adkll/upload-google-play@v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.SERVICE_ACCOUNT_JSON }}
