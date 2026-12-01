@@ -7,6 +7,10 @@ on:
         description: Path to the nix file to check and update
         type: string
         default: shell.nix
+      versions-file:
+        description: Optional file with an `ndk = "<version>"` line to keep on the latest stable NDK
+        type: string
+        default: ""
 
 jobs:
   update:
@@ -28,7 +32,7 @@ jobs:
       - name: Check for Android SDK updates
         id: update
         run: |
-          nix run github:SeineEloquenz/ci#check-android-versions -- "${{ inputs.nix-file }}"
+          nix run github:SeineEloquenz/ci#check-android-versions -- "${{ inputs.nix-file }}" ${{ inputs.versions-file && format('--versions-file "{0}"', inputs.versions-file) || '' }}
 
       - name: Create or update pull request
         if: steps.update.outputs.updated == 'true'

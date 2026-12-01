@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check for Android SDK version updates and update shell.nix."""
+"""Check for Android SDK version updates and update shell.nix and, optionally, the NDK version in a versions file."""
 
 import argparse
 import os
@@ -67,6 +67,7 @@ def parse_repo(data: bytes):
 
     build_tools = []
     platforms = []
+    ndks = []
 
     for pkg in root.iter():
         if strip_ns(pkg.tag) != "remotePackage":
@@ -95,8 +96,10 @@ def parse_repo(data: bytes):
                 build_tools.append(version)
         elif re.match(r"^platforms;android-\d+$", path):
             platforms.append(int(path.split("android-")[1]))
+        elif path.startswith("ndk;") and version:
+            ndks.append(version)
 
-    return build_tools, platforms
+    return build_tools, platforms, ndks
 
 
 def version_key(v: str):
@@ -121,12 +124,16 @@ def main() -> int:
         "shell_file",
         help="Path to the shell.nix file to update",
     )
+    parser.add_argument(
+        "--versions-file",
+        help='File with an `ndk = "<version>"` line to keep on the latest stable NDK, such as gradle/libs.versions.toml',
+    )
     args = parser.parse_args()
     shell_path = args.shell_file
 
     print("Fetching Android SDK repository manifest...")
     data = fetch_xml(REPO_URL)
-    build_tools, platforms = parse_repo(data)
+    build_tools, platforms, ndks = parse_repo(data)
 
     if not build_tools or not platforms:
         print("ERROR: failed to parse versions from repository XML", file=sys.stderr)
@@ -168,6 +175,21 @@ def main() -> int:
     else:
         new_plat = cur_plat
 
+    ndk_update = None
+    if args.versions_file:
+        with open(args.versions_file) as f:
+            versions = f.read()
+        m_ndk = re.search(r'^ndk\s*=\s*"([^"]+)"', versions, re.MULTILINE)
+        if not m_ndk or not ndks:
+            print(f"ERROR: could not find the NDK version in {args.versions_file} or the repository", file=sys.stderr)
+            return 1
+        cur_ndk = m_ndk.group(1)
+        latest_ndk = max(ndks, key=version_key)
+        print(f"Current NDK : {cur_ndk}, latest: {latest_ndk}")
+        if version_key(latest_ndk) > version_key(cur_ndk):
+            changes.append(f"- NDK: `{cur_ndk}` → `{latest_ndk}`")
+            ndk_update = re.sub(r'^(ndk\s*=\s*")[^"]+(")', rf"\g<1>{latest_ndk}\2", versions, count=1, flags=re.MULTILINE)
+
     if not changes:
         print("\nAll Android SDK versions are up to date.")
         set_github_output("updated", "false")
@@ -189,13 +211,18 @@ def main() -> int:
         updated,
     )
 
-    with open(shell_path, "w") as f:
-        f.write(updated)
+    if updated != shell:
+        with open(shell_path, "w") as f:
+            f.write(updated)
+        print(f"{shell_path} updated.")
 
-    print(f"{shell_path} updated.")
+    if ndk_update is not None:
+        with open(args.versions_file, "w") as f:
+            f.write(ndk_update)
+        print(f"{args.versions_file} updated.")
 
     pr_body = (
-        f"Automated update of Android SDK versions in `{shell_path}`.\n\n"
+        "Automated update of Android SDK versions.\n\n"
         "## Changes\n\n"
         + "\n".join(changes)
     )
