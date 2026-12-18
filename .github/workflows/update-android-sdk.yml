@@ -8,7 +8,7 @@ on:
         type: string
         default: shell.nix
       versions-file:
-        description: Optional file with an `ndk = "<version>"` line to keep on the latest stable NDK
+        description: Optional Gradle version catalog whose `compileSdk`, `buildTools` and `ndk` entries are kept in sync with the nix file. `compileSdk` is written as `<api>.<minor>`, so builds must read it with `release(api) { minorApiLevel = minor }`
         type: string
         default: ""
 
@@ -32,7 +32,8 @@ jobs:
       - name: Check for Android SDK updates
         id: update
         run: |
-          nix run github:SeineEloquenz/ci#check-android-versions -- "${{ inputs.nix-file }}" ${{ inputs.versions-file && format('--versions-file "{0}"', inputs.versions-file) || '' }}
+          nixpkgs=$(nix eval --raw --impure --expr "(builtins.getFlake \"path:$PWD\").inputs.nixpkgs.outPath")
+          nix run github:SeineEloquenz/ci#check-android-versions -- "${{ inputs.nix-file }}" --nixpkgs "$nixpkgs" ${{ inputs.versions-file && format('--versions-file "{0}"', inputs.versions-file) || '' }}
 
       - name: Create or update pull request
         if: steps.update.outputs.updated == 'true'

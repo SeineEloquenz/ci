@@ -1,109 +1,21 @@
 #!/usr/bin/env python3
-"""Check for Android SDK version updates and update shell.nix and, optionally, the NDK version in a versions file."""
+"""Update Android SDK versions to the newest stable ones packaged by a nixpkgs source tree."""
 
 import argparse
+import json
 import os
 import re
 import sys
-import urllib.request
-import xml.etree.ElementTree as ET
 
-REPO_URL = "https://dl.google.com/android/repository/repository2-3.xml"
-
-
-def strip_ns(tag: str) -> str:
-    return tag.split("}", 1)[-1] if "}" in tag else tag
-
-
-def fetch_xml(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "curl/7.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.read()
-
-
-def parse_revision(pkg):
-    """
-    Parse a package revision.
-
-    Returns:
-        (version_string, is_preview)
-    """
-    revision = None
-    for child in pkg:
-        if strip_ns(child.tag) == "revision":
-            revision = child
-            break
-
-    if revision is None:
-        return None, False
-
-    parts = {}
-    for elem in revision:
-        tag = strip_ns(elem.tag)
-        if elem.text and elem.text.strip():
-            parts[tag] = elem.text.strip()
-
-    major = parts.get("major", "0")
-    minor = parts.get("minor", "0")
-    micro = parts.get("micro", "0")
-    version = f"{major}.{minor}.{micro}"
-
-    preview = parts.get("preview")
-    if preview is not None:
-        return f"{version}-rc{preview}", True
-
-    return version, False
-
-
-def parse_repo(data: bytes):
-    root = ET.fromstring(data)
-
-    stable_id = "channel-0"
-    for elem in root.iter():
-        if strip_ns(elem.tag) == "channel":
-            if elem.text and "stable" in elem.text.lower():
-                stable_id = elem.get("id", "channel-0")
-                break
-
-    build_tools = []
-    platforms = []
-    ndks = []
-
-    for pkg in root.iter():
-        if strip_ns(pkg.tag) != "remotePackage":
-            continue
-
-        path = pkg.get("path", "")
-        channel_ref = None
-        is_obsolete = False
-
-        for child in pkg:
-            tag = strip_ns(child.tag)
-            if tag == "channelRef":
-                channel_ref = child.get("ref")
-            elif tag == "obsolete":
-                is_obsolete = True
-
-        if is_obsolete or channel_ref != stable_id:
-            continue
-
-        version, is_preview = parse_revision(pkg)
-        if is_preview:
-            continue
-
-        if path.startswith("build-tools;"):
-            if version:
-                build_tools.append(version)
-        elif re.match(r"^platforms;android-\d+$", path):
-            platforms.append(int(path.split("android-")[1]))
-        elif path.startswith("ndk;") and version:
-            ndks.append(version)
-
-    return build_tools, platforms, ndks
+REPO_JSON = "pkgs/development/mobile/androidenv/repo.json"
 
 
 def version_key(v: str):
     return tuple(int(x) for x in v.split("."))
+
+
+def latest(versions, pattern: str) -> str:
+    return max((v for v in versions if re.fullmatch(pattern, v)), key=version_key)
 
 
 def set_github_output(name: str, value: str) -> None:
@@ -116,120 +28,92 @@ def set_github_output(name: str, value: str) -> None:
         print(f"[output] {name}={value!r}")
 
 
+class Updater:
+    def __init__(self):
+        self.changes = []
+        self.files = {}
+
+    def read(self, path: str) -> str:
+        if path not in self.files:
+            with open(path) as f:
+                self.files[path] = f.read()
+        return self.files[path]
+
+    def has(self, path: str, pattern: str) -> bool:
+        return re.search(pattern, self.read(path), re.MULTILINE) is not None
+
+    def bump(self, path: str, pattern: str, target: str, label: str) -> None:
+        """Sets the first capture group of pattern in path to target when target is newer."""
+        text = self.read(path)
+        match = re.search(pattern, text, re.MULTILINE)
+        if not match:
+            raise SystemExit(f"ERROR: could not find {label} in {path}")
+        current = match.group(1)
+        if version_key(target) > version_key(current):
+            self.files[path] = text[: match.start(1)] + target + text[match.end(1) :]
+            self.changes.append(f"- {label}: `{current}` → `{target}`")
+
+    def write(self) -> None:
+        for path, text in self.files.items():
+            with open(path, "w") as f:
+                f.write(text)
+
+
+SHELL_BUILD_TOOLS = r'buildToolsVersion\s*=\s*"([^"]+)"'
+SHELL_PLATFORM = r'platformVersions\s*=\s*\[\s*"([^"]+)"\s*\]'
+CATALOG_COMPILE_SDK = r'^compileSdk\s*=\s*"([^"]+)"'
+CATALOG_BUILD_TOOLS = r'^buildTools\s*=\s*"([^"]+)"'
+CATALOG_NDK = r'^ndk\s*=\s*"([^"]+)"'
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Check for Android SDK version updates and update a shell file."
-    )
-    parser.add_argument(
-        "shell_file",
-        help="Path to the shell.nix file to update",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("shell_file", help="nix file declaring buildToolsVersion and platformVersions")
+    parser.add_argument("--nixpkgs", required=True, help="nixpkgs source tree the shell is built from")
     parser.add_argument(
         "--versions-file",
-        help='File with an `ndk = "<version>"` line to keep on the latest stable NDK, such as gradle/libs.versions.toml',
+        help="Gradle version catalog whose compileSdk, buildTools and ndk entries are kept in sync when present",
     )
     args = parser.parse_args()
-    shell_path = args.shell_file
 
-    print("Fetching Android SDK repository manifest...")
-    data = fetch_xml(REPO_URL)
-    build_tools, platforms, ndks = parse_repo(data)
+    with open(os.path.join(args.nixpkgs, REPO_JSON)) as f:
+        packages = json.load(f)["packages"]
 
-    if not build_tools or not platforms:
-        print("ERROR: failed to parse versions from repository XML", file=sys.stderr)
-        return 1
+    build_tools = latest(packages["build-tools"], r"\d+\.\d+\.\d+")
+    platform = latest(packages["platforms"], r"\d+\.\d+|\d+")
+    ndk = latest(packages["ndk"], r"\d+\.\d+\.\d+")
+    print(f"Newest in nixpkgs: build-tools {build_tools}, platform android-{platform}, NDK {ndk}")
 
-    latest_bt = max(build_tools, key=version_key)
-    latest_plat = str(max(platforms))
+    updater = Updater()
+    catalog = args.versions_file
+    minor_platforms = catalog is not None and updater.has(catalog, CATALOG_COMPILE_SDK)
+    # A plain "37" compileSdk compiles against android-37.0, so the shell may only move to minor
+    # platforms when the catalog moves compileSdk with it.
+    if not minor_platforms:
+        platform = platform.split(".")[0]
 
-    print(f"Latest build-tools : {latest_bt}")
-    print(f"Latest platform    : android-{latest_plat}")
+    updater.bump(args.shell_file, SHELL_BUILD_TOOLS, build_tools, "build-tools")
+    updater.bump(args.shell_file, SHELL_PLATFORM, platform, "platform")
+    if minor_platforms:
+        updater.bump(catalog, CATALOG_COMPILE_SDK, platform if "." in platform else f"{platform}.0", "compileSdk")
+    if catalog and updater.has(catalog, CATALOG_BUILD_TOOLS):
+        updater.bump(catalog, CATALOG_BUILD_TOOLS, build_tools, "buildTools")
+    if catalog and updater.has(catalog, CATALOG_NDK):
+        updater.bump(catalog, CATALOG_NDK, ndk, "NDK")
 
-    with open(shell_path) as f:
-        shell = f.read()
-
-    m_bt = re.search(r'buildToolsVersion\s*=\s*"([^"]+)"', shell)
-    m_plat = re.search(r'platformVersions\s*=\s*\[\s*"([^"]+)"\s*\]', shell)
-
-    if not m_bt or not m_plat:
-        print(f"ERROR: could not parse current versions from {shell_path}", file=sys.stderr)
-        return 1
-
-    cur_bt = m_bt.group(1)
-    cur_plat = m_plat.group(1)
-
-    print(f"\nCurrent build-tools : {cur_bt}")
-    print(f"Current platform    : android-{cur_plat}")
-
-    changes = []
-
-    if version_key(latest_bt) > version_key(cur_bt):
-        changes.append(f"- build-tools: `{cur_bt}` → `{latest_bt}`")
-        new_bt = latest_bt
-    else:
-        new_bt = cur_bt
-
-    if int(latest_plat) > int(cur_plat):
-        changes.append(f"- platform: `android-{cur_plat}` → `android-{latest_plat}`")
-        new_plat = latest_plat
-    else:
-        new_plat = cur_plat
-
-    ndk_update = None
-    if args.versions_file:
-        with open(args.versions_file) as f:
-            versions = f.read()
-        m_ndk = re.search(r'^ndk\s*=\s*"([^"]+)"', versions, re.MULTILINE)
-        if not m_ndk or not ndks:
-            print(f"ERROR: could not find the NDK version in {args.versions_file} or the repository", file=sys.stderr)
-            return 1
-        cur_ndk = m_ndk.group(1)
-        latest_ndk = max(ndks, key=version_key)
-        print(f"Current NDK : {cur_ndk}, latest: {latest_ndk}")
-        if version_key(latest_ndk) > version_key(cur_ndk):
-            changes.append(f"- NDK: `{cur_ndk}` → `{latest_ndk}`")
-            ndk_update = re.sub(r'^(ndk\s*=\s*")[^"]+(")', rf"\g<1>{latest_ndk}\2", versions, count=1, flags=re.MULTILINE)
-
-    if not changes:
-        print("\nAll Android SDK versions are up to date.")
+    if not updater.changes:
+        print("All Android SDK versions are up to date.")
         set_github_output("updated", "false")
         return 0
 
-    print("\nUpdates found:\n" + "\n".join(changes))
-
-    updated = shell
-
-    updated = re.sub(
-        r'(buildToolsVersion\s*=\s*")[^"]+(")',
-        rf"\g<1>{new_bt}\2",
-        updated,
-    )
-
-    updated = re.sub(
-        r'(platformVersions\s*=\s*\[)\s*"[^"]+"\s*(\])',
-        rf'\g<1> "{new_plat}" \2',
-        updated,
-    )
-
-    if updated != shell:
-        with open(shell_path, "w") as f:
-            f.write(updated)
-        print(f"{shell_path} updated.")
-
-    if ndk_update is not None:
-        with open(args.versions_file, "w") as f:
-            f.write(ndk_update)
-        print(f"{args.versions_file} updated.")
-
-    pr_body = (
-        "Automated update of Android SDK versions.\n\n"
-        "## Changes\n\n"
-        + "\n".join(changes)
-    )
-
+    updater.write()
+    print("Updates:\n" + "\n".join(updater.changes))
     set_github_output("updated", "true")
-    set_github_output("pr_body", pr_body)
-
+    set_github_output(
+        "pr_body",
+        "Automated update of Android SDK versions to the newest stable ones in the locked nixpkgs.\n\n"
+        "## Changes\n\n" + "\n".join(updater.changes),
+    )
     return 0
 
 
